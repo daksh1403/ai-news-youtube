@@ -124,7 +124,7 @@ You need **3 API keys** (all free). This takes about 10 minutes.
    - Name: "AI News Pipeline"
    - Click **Create**
 5. **Download** the `client_secrets.json` file
-6. Save it as `config/client_secrets.json`:
+6. Set the OAuth consent screen audience to **In production** before authorizing. External apps left in Testing receive YouTube-scope refresh tokens that expire after seven days. Save the downloaded Desktop app credentials as `config/client_secrets.json`. This file is excluded by `.gitignore`:
    ```bash
    mkdir config
    # Move the downloaded file:
@@ -190,7 +190,7 @@ IMAGE_PROVIDER=pollinations
 
 ## Step 4: YouTube OAuth Setup
 
-This step generates the refresh token needed for automatic uploads.
+This step authorizes your YouTube account once and saves a refresh token for automatic uploads. Complete the OAuth audience step above first.
 
 ```bash
 # Make sure config/ directory exists
@@ -204,24 +204,26 @@ What happens:
 1. A browser window opens
 2. Sign in with your YouTube/Google account
 3. Grant permission to upload videos
-4. Token is saved to `config/youtube_token.json`
-5. Script confirms your channel name
+4. Token is saved to `.gitignore`d `config/youtube_token.json`
+5. Script displays your channel name
 
-**Copy the refresh token to `.env`:**
+Set GitHub secrets by piping values from these ignored files. Do not print the refresh token or paste credentials into a command line:
 ```bash
-# The script prints it. Or extract manually:
-python -c "import json; t=json.load(open('config/youtube_token.json')); print(t['refresh_token'])"
+REPO="daksh1403/ai-news-youtube"
+set -euo pipefail
+jq -e 'all([.client_id, .client_secret, .refresh_token][]; type == "string" and length > 0)' config/youtube_token.json >/dev/null
+jq -ej .client_id config/youtube_token.json | gh secret set YOUTUBE_CLIENT_ID --repo "$REPO"
+jq -ej .client_secret config/youtube_token.json | gh secret set YOUTUBE_CLIENT_SECRET --repo "$REPO"
+jq -ej .refresh_token config/youtube_token.json | gh secret set YOUTUBE_REFRESH_TOKEN --repo "$REPO"
 ```
 
-Add to `.env`:
-```
-YOUTUBE_REFRESH_TOKEN=1//your_refresh_token_here
-```
+Set the Groq key with `gh secret set GROQ_API_KEY --repo "$REPO"` and enter it at the hidden prompt. Set optional Telegram values the same way. For local runs, keep credentials in the ignored `.env` file.
 
 **Verify it works:**
 ```bash
-python scripts/auth_youtube.py  # Should say "YouTube upload is now configured!"
+python scripts/auth_youtube.py --check
 ```
+Google sign-in and consent are needed once to create the refresh token. This check can be rerun without opening a browser and does not upload a video.
 
 ---
 
@@ -315,53 +317,60 @@ dir output\audio\*.mp3
 
 ## Step 8: Set Up Automatic 2 Videos/Day
 
-### Option A: GitHub Actions (Recommended — Runs Forever)
+### Option A: GitHub Actions
 
-This runs even when your computer is off. The pipeline executes on GitHub's servers.
+The pipeline runs on GitHub's servers while Actions is enabled and its account minutes and external API quotas remain available. GitHub may delay scheduled jobs during high load. Public repositories can have scheduled workflows disabled after 60 days without repository activity. The monthly heartbeat workflow updates `status/heartbeat.txt` to keep activity recorded. GitHub does not guarantee uninterrupted scheduled execution.
 
 **1. Authenticate GitHub CLI:**
 ```bash
 gh auth login
 ```
 
-**2. Set all 6 secrets:**
+**2. Set the required secrets:**
 ```bash
-REPO="YOUR_USERNAME/ai-news-youtube"  # Replace with YOUR repo
-
-gh secret set GROQ_API_KEY --body "gsk_your_key_here" --repo $REPO
-
-gh secret set YOUTUBE_CLIENT_ID --body "your_client_id.apps.googleusercontent.com" --repo $REPO
-
-gh secret set YOUTUBE_CLIENT_SECRET --body "GOCSPX-your_secret" --repo $REPO
-
-gh secret set YOUTUBE_REFRESH_TOKEN --body "1//your_refresh_token" --repo $REPO
-
-gh secret set TELEGRAM_BOT_TOKEN --body "123456789:ABCdef..." --repo $REPO
-
-gh secret set TELEGRAM_CHAT_ID --body "6786429335" --repo $REPO
+REPO="daksh1403/ai-news-youtube"
+set -euo pipefail
+jq -e 'all([.client_id, .client_secret, .refresh_token][]; type == "string" and length > 0)' config/youtube_token.json >/dev/null
+gh secret set GROQ_API_KEY --repo "$REPO" # Enter at the hidden prompt
+jq -ej .client_id config/youtube_token.json | gh secret set YOUTUBE_CLIENT_ID --repo "$REPO"
+jq -ej .client_secret config/youtube_token.json | gh secret set YOUTUBE_CLIENT_SECRET --repo "$REPO"
+jq -ej .refresh_token config/youtube_token.json | gh secret set YOUTUBE_REFRESH_TOKEN --repo "$REPO"
+gh secret set TELEGRAM_BOT_TOKEN --repo "$REPO" # Optional, hidden prompt
+gh secret set TELEGRAM_CHAT_ID --repo "$REPO" # Optional, hidden prompt
 ```
+
+Set `GROQ_API_KEY`, `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, and `YOUTUBE_REFRESH_TOKEN` as repository Actions secrets. Telegram secrets are optional. Never commit credentials or add them to workflow output.
 
 **3. Verify secrets are set:**
 ```bash
 gh secret list --repo YOUR_USERNAME/ai-news-youtube
 ```
 
-You should see all 6 secrets listed.
+You should see the required four secrets listed. GitHub hides secret values after saving them.
 
-**4. Trigger a test run:**
+**4. Check YouTube OAuth without uploading:**
+```bash
+gh workflow run oauth_check.yml --repo YOUR_USERNAME/ai-news-youtube
+```
+
+This checks the refresh token without uploading. Browser authorization is needed once in Step 4. Set the Google OAuth audience to In production before authorizing, since external apps left in Testing get YouTube-scope refresh tokens that expire after seven days. [Google OAuth refresh-token guidance](https://developers.google.com/identity/protocols/oauth2#expiration)
+
+**5. Trigger a publishing run:**
 ```bash
 gh workflow run daily_news.yml --repo YOUR_USERNAME/ai-news-youtube
 ```
 
-**5. Watch the run:**
+The pipeline now fails if required API or YouTube OAuth credentials are missing, and treats a failed YouTube upload as a failed production run. Generated video files are not retained as Actions artifacts unless you explicitly enable `upload_artifacts` for a manual run.
+
+**6. Watch the run:**
 ```bash
 gh run list --repo $REPO --limit 5
 gh run view --repo $REPO  # watch live
 ```
 
 **What happens automatically:**
-- **06:00 UTC daily** → Pipeline runs, produces 1 video
-- **14:00 UTC daily** → Pipeline runs, produces 1 video
+- **06:07 UTC daily** → Pipeline runs, produces 1 video
+- **14:23 UTC daily** → Pipeline runs, produces 1 video
 - **Telegram alerts** sent for each run
 - **Artifacts** saved for 7 days on GitHub
 
@@ -571,7 +580,7 @@ In CI, the uploader auto-refreshes expired tokens and saves them locally for the
 
 - Videos are always saved locally in `output/videos/` regardless of upload status
 - Check `pipeline.log` for error details
-- Re-authenticate: `python scripts/auth_youtube.py`
+- Reauthorize if the OAuth check reports revoked or invalid credentials: `python scripts/auth_youtube.py`, then update the GitHub refresh-token secret using the `jq | gh secret set` command in Step 4
 - Check Google Cloud Console for API quota
 
 ---

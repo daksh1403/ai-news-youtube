@@ -2,14 +2,27 @@ name: AI News Pipeline (2 Videos/Day)
 
 on:
   schedule:
-    - cron: '0 6 * * *'
-    - cron: '0 14 * * *'
+    - cron: '7 6 * * *'
+    - cron: '23 14 * * *'
   workflow_dispatch:
     inputs:
       mode:
         description: 'Pipeline mode'
-        required: false
-        default: 'daily_news'
+        required: true
+        type: choice
+        options:
+          - daily_news
+          - shorts
+          - deep_dive
+        default: daily_news
+      upload_artifacts:
+        description: 'Store generated output as an Actions artifact accessible to repository users'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 # Prevent overlapping runs — only one pipeline at a time
 concurrency:
@@ -18,11 +31,14 @@ concurrency:
 
 jobs:
   pipeline:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -30,52 +46,62 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
       - name: Install dependencies
         run: |
           pip install --upgrade pip
           pip install -e .
           pip install httpx
 
-      - name: Validate secrets
-        id: validate
+      - name: Validate required credentials
         run: |
-          missing=""
-          [ -z "${{ secrets.GROQ_API_KEY }}" ] && missing="$missing GROQ_API_KEY"
-          [ -z "${{ secrets.YOUTUBE_CLIENT_ID }}" ] && missing="$missing YOUTUBE_CLIENT_ID"
-          [ -z "${{ secrets.YOUTUBE_CLIENT_SECRET }}" ] && missing="$missing YOUTUBE_CLIENT_SECRET"
-          if [ -n "$missing" ]; then
-            echo "::warning::Missing secrets:$missing — some features may be limited"
-          fi
-          echo "ready=true" >> $GITHUB_OUTPUT
+          for key in GROQ_API_KEY YOUTUBE_CLIENT_ID YOUTUBE_CLIENT_SECRET YOUTUBE_REFRESH_TOKEN; do
+            if [ -z "${!key}" ]; then
+              echo "Required Actions secret is missing: $key" >&2
+              exit 1
+            fi
+          done
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+
+      - name: Check YouTube OAuth before video generation
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python scripts/auth_youtube.py --check
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Initialize database
         run: python scripts/seed_sources.py
 
       - name: Notify — Pipeline starting
-        if: always()
         continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PIPELINE_SCHEDULE: ${{ github.event.schedule }}
         run: |
           python -c "
           import httpx, os
           token = os.getenv('TELEGRAM_BOT_TOKEN', '')
           chat_id = os.getenv('TELEGRAM_CHAT_ID', '')
           if token and chat_id:
-              run = '${{ github.run_number }}'
-              hour = '${{ github.event.schedule }}' or 'manual'
+              run = os.environ.get('GITHUB_RUN_NUMBER', 'unknown')
+              hour = os.environ.get('PIPELINE_SCHEDULE', '') or 'manual'
               try:
-                  httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
+                  response = httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
                       'chat_id': chat_id,
                       'text': f'🚀 <b>Pipeline Run #{run} Started</b>\n⏰ Schedule: {hour}\n🌐 GitHub Actions',
                       'parse_mode': 'HTML'
                   }, timeout=10)
-              except Exception as e:
-                  print(f'Telegram notification failed: {e}')
+                  response.raise_for_status()
+              except Exception:
+                  print('Telegram start notification failed')
           else:
               print('Telegram not configured, skipping start notification')
           "
@@ -90,9 +116,12 @@ jobs:
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           DATABASE_PATH: pipeline_data.db
+          REQUIRE_YOUTUBE_UPLOAD: '1'
+          AUTO_UPLOAD: 'true'
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python scripts/run_pipeline.py --mode ${{ github.event.inputs.mode || 'daily_news' }}
+          PIPELINE_MODE: ${{ inputs.mode || 'daily_news' }}
+        run: python scripts/run_pipeline.py --mode "$PIPELINE_MODE"
 
       - name: Collect analytics
         if: success()
@@ -108,12 +137,13 @@ jobs:
         run: python scripts/sync_turso.py
 
       - name: Upload artifacts
-        if: success()
+        if: success() && inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: pipeline-output-${{ github.run_id }}
           path: output/
           retention-days: 7
+          if-no-files-found: ignore
 
       - name: Notify — Pipeline failed
         if: failure()
@@ -127,17 +157,18 @@ jobs:
           token = os.getenv('TELEGRAM_BOT_TOKEN', '')
           chat_id = os.getenv('TELEGRAM_CHAT_ID', '')
           if token and chat_id:
-              run = '${{ github.run_number }}'
-              url = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+              run = os.environ.get('GITHUB_RUN_NUMBER', 'unknown')
+              url = os.environ.get('GITHUB_SERVER_URL', '') + '/' + os.environ.get('GITHUB_REPOSITORY', '') + '/actions/runs/' + os.environ.get('GITHUB_RUN_ID', '')
               try:
-                  httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
+                  response = httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
                       'chat_id': chat_id,
                       'text': f'❌ <b>Pipeline Run #{run} FAILED</b>\n\n🔗 <a href=\"{url}\">View GitHub Actions Log</a>\n\nCheck the log for error details.',
                       'parse_mode': 'HTML',
                       'disable_web_page_preview': True
                   }, timeout=10)
-              except Exception as e:
-                  print(f'Telegram notification failed: {e}')
+                  response.raise_for_status()
+              except Exception:
+                  print('Telegram failure notification failed')
           else:
               print('Telegram not configured, skipping failure notification')
           "
@@ -154,21 +185,18 @@ jobs:
           token = os.getenv('TELEGRAM_BOT_TOKEN', '')
           chat_id = os.getenv('TELEGRAM_CHAT_ID', '')
           if token and chat_id:
-              run = '${{ github.run_number }}'
-              url = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+              run = os.environ.get('GITHUB_RUN_NUMBER', 'unknown')
+              url = os.environ.get('GITHUB_SERVER_URL', '') + '/' + os.environ.get('GITHUB_REPOSITORY', '') + '/actions/runs/' + os.environ.get('GITHUB_RUN_ID', '')
               try:
-                  httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
+                  response = httpx.post(f'https://api.telegram.org/bot{token}/sendMessage', json={
                       'chat_id': chat_id,
                       'text': f'✅ <b>Pipeline Run #{run} Complete</b>\n\n🎬 Check uploads on YouTube\n🔗 <a href=\"{url}\">GitHub Actions Log</a>',
                       'parse_mode': 'HTML',
                       'disable_web_page_preview': True
                   }, timeout=10)
-              except Exception as e:
-                  print(f'Telegram notification failed: {e}')
+                  response.raise_for_status()
+              except Exception:
+                  print('Telegram success notification failed')
           else:
               print('Telegram not configured, skipping success notification')
           "
-
-      - name: Keep-alive heartbeat
-        if: always()
-        run: echo "Pipeline run completed at $(date -u)"

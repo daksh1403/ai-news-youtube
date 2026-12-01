@@ -1,5 +1,6 @@
 import uuid
 import logging
+import os
 from langgraph.graph import StateGraph, END
 from agents.state import PipelineState
 from agents.collector import NewsCollectorAgent
@@ -153,6 +154,12 @@ async def run_pipeline(mode: str = "daily_news", config=None) -> dict:
 
     try:
         result = await pipeline.ainvoke(initial_state)
+        if (
+            os.getenv("REQUIRE_YOUTUBE_UPLOAD", "").lower() in ("1", "true", "yes")
+            and initial_state["auto_upload"]
+            and result.get("youtube_video_id") in (None, "", "local_only")
+        ):
+            raise RuntimeError("Required YouTube upload did not produce a video ID")
         logger.info(f"PIPELINE COMPLETE - Run {run_id}")
         logger.info(f"Video: {result.get('video_path', 'N/A')}")
         logger.info(f"YouTube: {result.get('youtube_url', 'N/A')}")

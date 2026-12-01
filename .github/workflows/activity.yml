@@ -1,0 +1,37 @@
+name: Keep scheduled runs active
+
+on:
+  schedule:
+    - cron: '17 9 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: activity-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Record monthly repository activity
+        run: |
+          mkdir -p status
+          date -u +%Y-%m > status/heartbeat.txt
+          git add status/heartbeat.txt
+          if git diff --cached --quiet -- status/heartbeat.txt; then
+            echo "Heartbeat is already current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: monthly Actions heartbeat"
+          git pull --rebase origin main
+          git push origin HEAD:main

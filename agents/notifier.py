@@ -19,7 +19,15 @@ from datetime import datetime, timezone
 from typing import Optional
 from html import escape as html_escape
 
+
+def _safe_telegram_error(error: Exception, token: str) -> str:
+    message = str(error)
+    if token:
+        message = message.replace(token, "[redacted]")
+    return message[:300]
+
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Pipeline steps in order - used to identify where failures occurred
 PIPELINE_STEPS = [
@@ -81,7 +89,7 @@ class TelegramNotifier:
             logger.warning("httpx not installed - cannot send Telegram notification")
             return False
         except Exception as e:
-            logger.warning(f"Telegram notification failed: {e}")
+            logger.warning("Telegram notification failed: %s", _safe_telegram_error(e, self.bot_token))
             return False
 
     def send_run_success(self, result: dict, run_id: str = "") -> bool:
@@ -289,7 +297,7 @@ class TelegramNotifier:
             return True
 
         except Exception as e:
-            logger.warning(f"Command check failed: {e}")
+            logger.warning("Telegram command check failed: %s", _safe_telegram_error(e, self.bot_token))
             return False
 
     def _send_truncated(self, text: str) -> bool:

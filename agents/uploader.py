@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -52,6 +53,8 @@ class UploadAgent:
 
         if not video_path or not Path(video_path).exists():
             logger.warning("No video file to upload")
+            if os.getenv("REQUIRE_YOUTUBE_UPLOAD", "").lower() in ("1", "true", "yes") and auto_upload:
+                raise RuntimeError("YouTube upload is required, but the pipeline produced no video file")
             return {**state, "youtube_video_id": "", "youtube_url": "", "current_step": "analytics"}
 
         # Upload if auto_upload is enabled (the primary path for automation)
@@ -67,6 +70,8 @@ class UploadAgent:
         uploader = self._get_uploader()
         if not uploader:
             logger.warning("YouTube API not available, skipping upload")
+            if os.getenv("REQUIRE_YOUTUBE_UPLOAD", "").lower() in ("1", "true", "yes") and auto_upload:
+                raise RuntimeError("YouTube upload is required, but YouTube OAuth is unavailable")
             return {**state, "youtube_video_id": "local_only", "youtube_url": "", "current_step": "analytics"}
 
         logger.info("Uploading Short to YouTube...")
@@ -103,6 +108,8 @@ class UploadAgent:
 
         if "error" in result:
             logger.error(f"Upload error: {result['error']}")
+            if os.getenv("REQUIRE_YOUTUBE_UPLOAD", "").lower() in ("1", "true", "yes") and auto_upload:
+                raise RuntimeError("YouTube upload is required, but upload failed")
             return {**state, "youtube_video_id": "", "youtube_url": "", "current_step": "analytics"}
 
         logger.info(f"Uploaded: {result.get('url', '')}")

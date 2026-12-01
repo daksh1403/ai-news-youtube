@@ -176,10 +176,19 @@ class LLMRouter:
 
     def _record_failure(self, provider_name: str, error: str):
         state = self.providers[provider_name]
-        state.last_error = error
+        error_lower = error.lower()
+        if "429" in error or "rate" in error_lower or "limit" in error_lower:
+            state.last_error = "rate limited"
+        elif "401" in error or "403" in error or "auth" in error_lower or "key" in error_lower:
+            state.last_error = "authentication rejected"
+        elif "404" in error or "model" in error_lower or "not found" in error_lower:
+            state.last_error = "model or endpoint unavailable"
+        elif "503" in error or "unavailable" in error_lower:
+            state.last_error = "provider unavailable"
+        else:
+            state.last_error = "request failed"
         state.last_error_time = time.time()
 
-        error_lower = error.lower()
         if "rate" in error_lower or "limit" in error_lower or "429" in error:
             state.available = False
             state.cooldown_until = time.time() + 300
@@ -192,13 +201,19 @@ class LLMRouter:
             state.available = False
             state.cooldown_until = time.time() + 120
             logger.warning(f"{provider_name} unavailable, retrying in 2 min")
+        elif any(status in error for status in ("400", "401", "403", "404")):
+            # Invalid or retired model IDs and rejected credentials won't recover
+            # by retrying every prompt. Cool down this provider and try the next.
+            state.available = False
+            state.cooldown_until = time.time() + 3600
+            logger.warning("%s rejected the request; cooling down 1 hour", provider_name)
 
     def _get_model_for_provider(self, provider: str, task: str = "general") -> str:
         models = {
             "groq": {
-                "quality": "llama-3.3-70b-versatile",
-                "general": "llama-3.1-8b-instant",
-                "fast": "llama-3.1-8b-instant",
+                "quality": os.getenv("GROQ_MODEL_QUALITY", "openai/gpt-oss-120b"),
+                "general": os.getenv("GROQ_MODEL_GENERAL", "openai/gpt-oss-20b"),
+                "fast": os.getenv("GROQ_MODEL_GENERAL", "openai/gpt-oss-20b"),
             },
             "openrouter": {
                 "quality": "meta-llama/llama-3.3-70b-instruct:free",
@@ -237,7 +252,9 @@ class LLMRouter:
             except Exception as e:
                 error_str = str(e)
                 self._record_failure(provider_name, error_str)
-                logger.warning(f"{provider_name} failed: {error_str[:80]}")
+                # Provider exceptions can include request payloads, headers, or
+                # credentials. Keep public CI logs to a stable, non-sensitive line.
+                logger.warning("%s request failed; trying the next provider", provider_name)
                 continue
 
         logger.warning("ALL providers failed, using local template fallback")
